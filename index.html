@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MIDI PLAYER WEB</title>
+<style>
+  #chanWrap { overflow-x: auto; }
+  #chans { border:1px solid black; white-space: nowrap; font-size: 11px; line-height: 1.2; }
+  #chans th, #chans td { border: 1px solid #000; padding: 0 4px; text-align: left; }
+  #chans th { background: #f4f4f4; }
+  #chans tr.on { background: #eef6ff; }
+  #chans td.ch-color { width: 24px; }
+  #chans td.ch-state { width: 40px; text-align: center; }
+  #chans .num { width: 28px; text-align: right; font-variant-numeric: tabular-nums; }
+  #chans .bend { width: 84px; }
+  #chans .notes { width: 220px; min-width: 220px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+  #chans td:nth-child(3) { width: 110px; min-width: 110px; max-width: 110px; overflow: hidden; text-overflow: ellipsis; }
+</style>
+</head>
+<body>
+<h1>MIDI プレイヤー WEB</h1>
+<input type="file" id="sfInput" accept=".sf2">
+<input type="file" id="midInput" accept=".mid,.midi">
+<script src="sf2.js"></script>
+<script src="midi.js"></script>
+<button id="play" disabled>再生</button>
+<button id="stop" class="alt" disabled>停止</button>
+<div id="chanWrap">
+<table id="chans">
+  <thead>
+    <tr>
+      <th>CH</th>
+      <th>状態</th>
+      <th>楽器名</th>
+      <th class="num">Vol</th>
+      <th class="num">Pan</th>
+      <th class="num bend">Bend(半音)</th>
+      <th class="notes">ノート番号</th>
+    </tr>
+  </thead>
+  <tbody id="chanBody"></tbody>
+</table>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+//let clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+var sf = null;
+var ctx = null;
+var synth = null;
+let playing = false, pos = 0;
+let idx = 0, t0 = 0, timer = 0;
+let used = [], lo = 36, hi = 96;
+
+const fmt = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+const say = m => { const el = $('status'); if (el) el.textContent = m; };
+const setText = (id, text) => { const el = $(id); if (el) el.textContent = text; };
+const ready = () => !!(sf && midiData);
+
+function refresh() {
+  if ($('play')) {
+    $('play').disabled = !ready();
+    $('play').textContent = playing ? '一時停止' : '再生';
+  }
+  if ($('stop')) $('stop').disabled = !ready();
+  if ($('seek')) $('seek').disabled = !ready();
+}
+
+const worker = new Worker('worker.js');
+function ensure() {
+  if (!ctx) {
+    ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'playback' });
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -6; comp.knee.value = 10; comp.ratio.value = 4;
+    synth = ctx.createBiquadFilter(); // 低音の持ち上げ
+    synth.type = 'lowshelf'; synth.frequency.value = 200; synth.gain.value = 6;
+    synth.connect(comp); comp.connect(ctx.destination);
+  }
+  return ctx.resume();
+}
+
+const DEFAULT_SF = 'GM.sf2'; // 別サーバーに置く場合はURLに変える(CORS許可が必要)
+let sfReq = 0; // 後から始めた読み込みを優先する
+
+function useSF(buf, label) {
+  worker.postMessage({ sf: buf, label, req: sfReq }, [buf]);
+}
+
+function onSF(m) {
+  stop();
+  const { names } = m.sf;
+  sf = { ...m.sf, find: (b, p) => ({ name: names[b * 128 + p] || (b === 128 && names[16384]) || names[p] || names[0] || '' }) };
+  setText('sfName', `${m.label}(${sf.count}プリセット)`);
+  say(midiData ? '再生できます。' : 'MIDIファイルを選ぶと再生できます。');
+  refresh(); draw();
+}
+
+async function download(url, id) {
+  const res = await fetch(url);
+  if (!res.ok) return null;
+  if (!res.body) return res.arrayBuffer();
+  const total = +res.headers.get('Content-Length') || 0, reader = res.body.getReader(), parts = [];
+  let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (id !== sfReq) { reader.cancel(); return null; }
+    if (done) break;
+    parts.push(value);
+    got += value.length;
+    const mb = (got / 1048576).toFixed(1);
+    say(total && got <= total ? `GM.sf2を読み込み中… ${Math.floor(got / total * 100)}%` : `GM.sf2を読み込み中… ${mb}MB`);
+  }
+  return new Blob(parts).arrayBuffer();
+}
+
+async function loadDefault() {
+  const id = ++sfReq;
+  say('GM.sf2を読み込み中…');
+  try {
+    const buf = await download(DEFAULT_SF, id);
+    if (buf && id === sfReq) useSF(buf, 'GM.sf2');
+    else if (id === sfReq) {
+      setText('sfName', '未選択');
+      say('.sf2ファイルを選んでください。');
+    }
+  } catch (err) {
+    if (id !== sfReq) return;
+    setText('sfName', '未選択');
+    say('.sf2ファイルを選んでください。');
+  }
+}
+
+if ($('sfInput')) {
+  $('sfInput').addEventListener('change', async e => {
+    const f = e.target.files[0];
+    if (!f) return;
+    const id = ++sfReq;
+    say('SF2を読み込み中…');
+    try {
+      const buf = await f.arrayBuffer();
+      if (id === sfReq) useSF(buf, f.name);
+    } catch (err) {
+      if (!sf) setText('sfName', '未選択');
+    }
+  });
+}
+
+if ($('midInput')) {
+  $('midInput').addEventListener('change', async e => {
+    const f = e.target.files[0];
+    if (!f) return;
+    stop();
+    try {
+      midi(new DataView(await f.arrayBuffer()));
+      setText('midName', `${f.name}(${fmt(midiData.duration)}、${midiData.notes.length}ノート)`);
+      used = [];
+      prep();
+      buildChans();
+      say(sf ? 'MIDIを読み込みました。' : 'MIDIを読み込みました。サウンドフォントの準備を待っています…');
+    } catch (err) {
+      midiData = null;
+      setText('midName', '未選択');
+    }
+    refresh(); draw();
+  });
+}
+
+// ---- シーケンサー(合成はWorker、ここは並べて鳴らすだけ) ----
+const PRE = 3, AHEAD = 12;
+let gen = 0, rendered = 0, started = false, waiting = false;
+const sources = new Set();
+
+const lower = (l, t) => {
+  let a = 0, b = l.length;
+  while (a < b) { const m = (a + b) >> 1; if (l[m].t < t) a = m + 1; else b = m; }
+  return a;
+};
+
+function prep() {
+  const { events, notes } = midiData, TYPE = { off: 0, on: 1, cc: 2, pc: 3, bend: 4 };
+  const t = new Float64Array(events.length), d = new Uint32Array(events.length);
+  events.forEach((e, i) => {
+    t[i] = e.t;
+    d[i] = TYPE[e.type] << 28 | e.ch << 24 | e.a << 8 | e.b;
+  });
+  worker.postMessage({ song: { t, d } }, [t.buffer, d.buffer]);
+  midiData.ctl = events.filter(e => e.type !== 'on' && e.type !== 'off');
+  chNotes = Array.from({ length: 16 }, () => []);
+  maxLen = new Array(16).fill(0);
+  for (const n of notes) {
+    chNotes[n.ch].push(n);
+    maxLen[n.ch] = Math.max(maxLen[n.ch], n.end - n.t);
+  }
+  midiData.events = null; // 表示に不要なので解放
+}
+
+function pump() {
+  if (!playing || waiting || rendered > midiData.duration + 2) return;
+  if (started && rendered - (ctx.currentTime - t0) > AHEAD) return;
+  waiting = true;
+  worker.postMessage({ need: gen });
+}
+
+worker.onmessage = ({ data: m }) => {
+  if (m.sf) { if (m.req === sfReq) onSF(m); return; }
+  if (m.err) { say(m.err); return; }
+  if (m.id !== gen || !playing) return;
+  waiting = false;
+  const buf = ctx.createBuffer(2, m.L.length, 32000);
+  buf.copyToChannel(m.L, 0); buf.copyToChannel(m.R, 1);
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  src.connect(synth);
+  src.onended = () => { sources.delete(src); src.disconnect(); };
+  src.at = m.at;
+  sources.add(src);
+  rendered = m.at + buf.duration;
+  if (started) {
+    const late = ctx.currentTime + 0.05 - (t0 + m.at);
+    if (late > 0) t0 += late;
+    src.start(t0 + m.at);
+  } else if (rendered - pos >= PRE) begin();
+  pump();
+};
+
+function begin() {
+  t0 = ctx.currentTime + 0.1 - pos;
+  started = true;
+  for (const src of sources) src.start(t0 + src.at);
+  say('再生中');
+}
+
+function halt() {
+  gen++;
+  clearInterval(timer);
+  for (const src of sources) {
+    src.onended = null;
+    try { src.stop(); } catch (e) {}
+    src.disconnect();
+  }
+  sources.clear();
+  started = waiting = false;
+}
+
+function tick() {
+  pump();
+  if (!started) return;
+  if (ctx.currentTime - t0 > midiData.duration + 3) stop();
+  else if (!document.hidden) draw();
+}
+
+function startAt() {
+  rendered = pos;
+  worker.postMessage({ start: pos, id: gen });
+  timer = setInterval(tick, 125); // 画面更新は毎秒8回
+  say('準備中…');
+  pump();
+}
+
+async function play() {
+  if (!ready()) return;
+  playing = true;
+  refresh();
+  await ensure();
+  if (!playing) return;
+  halt();
+  if (pos >= midiData.duration) pos = 0;
+  startAt();
+}
+
+function pause() {
+  if (!playing) return;
+  if (started) pos = clamp(ctx.currentTime - t0, 0, midiData.duration);
+  playing = false;
+  halt();
+  refresh();
+}
+
+function stop() {
+  if (playing) pause();
+  pos = 0;
+  refresh(); draw();
+}
+
+function seekTo(t) {
+  pos = clamp(t, 0, midiData.duration);
+  if (playing && ctx) { halt(); startAt(); }
+  draw();
+}
+
+if ($('play')) $('play').onclick = () => playing ? pause() : play();
+if ($('stop')) $('stop').onclick = stop;
+if ($('seek')) $('seek').oninput = e => seekTo(e.target.value / 1000 * midiData.duration);
+// ---- 描画 ----
+let chanEls = [];
+
+function buildChans() {
+  const body = $('chanBody');
+  if (!body) return;
+  body.innerHTML = '';
+  chanEls = [];
+  used.forEach((u, i) => {
+    if (!u) return;
+    const tr = document.createElement('tr');
+
+    const tdCh = document.createElement('td');
+    tdCh.className = 'ch-color';
+    tdCh.style.borderLeft = `6px solid hsl(${i * 47 % 360} 70% 45%)`;
+    tdCh.textContent = i + 1;
+
+    const tdState = document.createElement('td');
+    tdState.className = 'ch-state';
+    tdState.textContent = '-';
+
+    const tdName = document.createElement('td');
+
+    tr.appendChild(tdCh);
+    tr.appendChild(tdState);
+    tr.appendChild(tdName);
+    const cells = ['num', 'num', 'num bend', 'notes'].map(cls => {
+      const td = document.createElement('td');
+      td.className = cls;
+      td.textContent = '-';
+      tr.appendChild(td);
+      return td;
+    });
+    body.appendChild(tr);
+
+    chanEls[i] = { tr, tdState, tdName, cells, text: '', on: false };
+  });
+}
+
+// ---- 表示用のチャンネル状態(停止中・シーク中も現在位置に合わせる) ----
+const view = Array.from({ length: 16 }, () => new Chan());
+let viewIdx = 0, viewT = 0, viewData = null, chNotes = [], maxLen = [];
+
+function syncView(t) {
+  if (viewData !== midiData || t < viewT) {
+    view.forEach(c => c.reset());
+    viewIdx = 0;
+    viewData = midiData;
+  }
+  viewT = t;
+  const list = midiData.ctl;
+  for (; viewIdx < list.length && list[viewIdx].t <= t; viewIdx++) {
+    const e = list[viewIdx], c = view[e.ch];
+    if (e.type === 'pc') c.prog = e.a;
+    else if (e.type === 'bend') c.bend = e.a - 8192; // 表示用は生の値
+    else if (e.a === 0) c.bank = e.b;
+    else if (e.a === 7) c.vol = e.b;
+    else if (e.a === 10) c.pan = e.b;
+    else if (e.a === 101) c.rpn[0] = e.b;
+    else if (e.a === 100) c.rpn[1] = e.b;
+    else if (e.a === 6 && c.rpn[0] === 0 && c.rpn[1] === 0) c.range = e.b;
+    else if (e.a === 121) c.bend = 0;
+  }
+}
+
+const panText = p => p === 64 ? 'C' : p < 64 ? `L${64 - p}` : `R${p - 64}`;
+const signed = (v, d = 0) => (v > 0 ? '+' : '') + v.toFixed(d);
+const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+
+function noteText(i, t) {
+  const l = chNotes[i], on = new Set();
+  const e = lower(l, t + 1e-6);
+  for (let k = e - 1; k >= 0 && k >= e - 256 && l[k].t >= t - maxLen[i]; k--) { // 調べるのは直近256ノートまで
+    if (l[k].end > t) on.add(l[k].note);
+  }
+  return [...on].sort((a, b) => a - b).map(n => `${n}(${NAMES[n % 12]}${Math.floor(n / 12) - 1})`).join(' ') || '-';
+}
+
+function draw() {
+  const cur = playing && started ? Math.max(0, ctx.currentTime - t0) : pos;
+
+  if (!midiData) return;
+
+  setText('time', `${fmt(cur)} / ${fmt(midiData.duration)}`);
+  if ($('seek') && document.activeElement !== $('seek')) {
+    $('seek').value = cur / (midiData.duration || 1) * 1000;
+  }
+
+  syncView(cur);
+  chanEls.forEach((el, i) => {
+    if (!el) return;
+    let name = '';
+    if (sf) {
+      const c = view[i];
+      const p = sf.find(i === 9 ? 128 : c.bank, c.prog);
+      name = p ? p.name : '';
+    }
+    if (el.text !== name) {
+      el.tdName.textContent = el.tdName.title = name;
+      el.text = name;
+    }
+    const c = view[i];
+    [c.vol, panText(c.pan), `${signed(c.bend)} (${signed(c.bend / 8192 * c.range, 2)})`, noteText(i, cur)]
+      .forEach((v, k) => {
+        const td = el.cells[k], s = String(v);
+        if (td.textContent !== s) td.textContent = s;
+      });
+    const isOn = el.cells[3].textContent !== '-';
+    if (el.on !== isOn) {
+      el.tr.className = isOn ? 'on' : '';
+      el.tdState.textContent = isOn ? '再生中' : '-';
+      el.on = isOn;
+    }
+  });
+}
+
+draw();
+loadDefault();
+</script>
+</body>
+</html>
