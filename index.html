@@ -66,16 +66,14 @@ function refresh() {
   if ($('seek')) $('seek').disabled = !ready();
 }
 
-const worker = new Worker('worker.js');
 function ensure() {
   if (!ctx) {
-    ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'playback' });
-    const comp = ctx.createDynamicsCompressor();
-    comp.threshold.value = -6; comp.knee.value = 10; comp.ratio.value = 4;
-    synth = ctx.createBiquadFilter(); // 低音の持ち上げ
-    synth.type = 'lowshelf'; synth.frequency.value = 200; synth.gain.value = 6;
-    synth.connect(comp); comp.connect(ctx.destination);
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    synth = new Synth(ctx);
+    if ($('vol')) synth.setVolume($('vol').value / 100);
+    if ($('bass')) synth.setBass(+$('bass').value);
   }
+  synth.sf = sf;
   return ctx.resume();
 }
 
@@ -83,14 +81,11 @@ const DEFAULT_SF = 'GM.sf2'; // 別サーバーに置く場合はURLに変える
 let sfReq = 0; // 後から始めた読み込みを優先する
 
 function useSF(buf, label) {
-  worker.postMessage({ sf: buf, label, req: sfReq }, [buf]);
-}
-
-function onSF(m) {
+  const next = new SF2(buf); // 失敗したら今のSF2を残す
   stop();
-  const { names } = m.sf;
-  sf = { ...m.sf, find: (b, p) => ({ name: names[b * 128 + p] || (b === 128 && names[16384]) || names[p] || names[0] || '' }) };
-  setText('sfName', `${m.label}(${sf.count}プリセット)`);
+  sf = next;
+  if (synth) synth.sf = sf;
+  setText('sfName', `${label}(${sf.name ? sf.name + '、' : ''}${sf.list.length}プリセット)`);
   say(midiData ? '再生できます。' : 'MIDIファイルを選ぶと再生できます。');
   refresh(); draw();
 }
@@ -154,7 +149,12 @@ if ($('midInput')) {
       midi(new DataView(await f.arrayBuffer()));
       setText('midName', `${f.name}(${fmt(midiData.duration)}、${midiData.notes.length}ノート)`);
       used = [];
-      prep();
+      midiData.notes.forEach(n => used[n.ch] = true);
+      let mn = 127, mx = 0;
+      for (const n of midiData.notes) { if (n.note < mn) mn = n.note; if (n.note > mx) mx = n.note; }
+      lo = Math.max(0, mn - 1); hi = Math.min(127, mx + 1);
+      if (hi - lo < 24) hi = lo + 24;
+      buildLanes();
       buildChans();
       say(sf ? 'MIDIを読み込みました。' : 'MIDIを読み込みました。サウンドフォントの準備を待っています…');
     } catch (err) {
@@ -165,9 +165,9 @@ if ($('midInput')) {
   });
 }
 
-// ---- シーケンサー(合成はWorker、ここは並べて鳴らすだけ) ----
-const PRE = 3, AHEAD = 12;
-let gen = 0, rendered = 0, started = false, waiting = false;
+// ---- シーケンサー(先読みレンダリング) ----
+const CHUNK = 16, PRE = 32, AHEAD = 64;
+let gen = 0, rendered = 0, started = false;
 const sources = new Set();
 
 const lower = (l, t) => {
@@ -176,58 +176,74 @@ const lower = (l, t) => {
   return a;
 };
 
-function prep() {
-  const { events, notes } = midiData, TYPE = { off: 0, on: 1, cc: 2, pc: 3, bend: 4 };
-  const t = new Float64Array(events.length), d = new Uint32Array(events.length);
-  events.forEach((e, i) => {
-    t[i] = e.t;
-    d[i] = TYPE[e.type] << 28 | e.ch << 24 | e.a << 8 | e.b;
-  });
-  worker.postMessage({ song: { t, d } }, [t.buffer, d.buffer]);
-  midiData.ctl = events.filter(e => e.type !== 'on' && e.type !== 'off');
-  chNotes = Array.from({ length: 16 }, () => []);
-  maxLen = new Array(16).fill(0);
-  for (const n of notes) {
-    chNotes[n.ch].push(n);
-    maxLen[n.ch] = Math.max(maxLen[n.ch], n.end - n.t);
+async function render(a) {
+  const { events, ctl, notes, pedals } = midiData, b = a + CHUNK;
+  let end = b;
+  for (let i = lower(notes, a); i < notes.length && notes[i].t < b; i++) {
+    const n = notes[i];
+    let e = n.end;
+    const p = pedals[n.ch], j = lower(p, e);
+    if (j > 0 && p[j - 1].b >= 64) {
+      let k = j;
+      while (k < p.length && p[k].b >= 64) k++;
+      e = k < p.length ? p[k].t : midiData.duration;
+    }
+    end = Math.max(end, e);
   }
-  midiData.events = null; // 表示に不要なので解放
+  const rate = ctx.sampleRate;
+  const off = new OfflineAudioContext(2, Math.ceil((end - a + 4) * rate), rate);
+  const s = new Synth(off);
+  s.sf = sf;
+  s.maxTails = Infinity;
+  s.master.disconnect();
+  s.master.connect(off.destination);
+  const first = lower(ctl, a);
+  for (let i = 0; i < first; i++) s.handle(ctl[i], null);
+  for (let i = 0; i < 16; i++) s.chanApply(i, 0);
+  for (let i = lower(events, a); i < events.length && events[i].t <= end; i++) {
+    const e = events[i];
+    if (e.type !== 'on' || e.t < b) s.handle(e, e.t - a);
+  }
+  return off.startRendering();
 }
 
-function pump() {
-  if (!playing || waiting || rendered > midiData.duration + 2) return;
-  if (started && rendered - (ctx.currentTime - t0) > AHEAD) return;
-  waiting = true;
-  worker.postMessage({ need: gen });
+async function fill(id) {
+  try {
+    while (id === gen && rendered <= midiData.duration) {
+      if (started && rendered - (ctx.currentTime - t0) > AHEAD) {
+        await new Promise(r => setTimeout(r, 200));
+        continue;
+      }
+      const a = rendered, buf = await render(a);
+      if (id !== gen) return;
+      if (started) {
+        const late = ctx.currentTime + 0.05 - (t0 + a);
+        if (late > 0) t0 += late;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(synth.master);
+      src.onended = () => { sources.delete(src); src.disconnect(); };
+      sources.add(src);
+      rendered += CHUNK;
+      if (started) src.start(t0 + a);
+      else {
+        src.at = a;
+        if (rendered - pos >= PRE || rendered > midiData.duration) begin();
+        else say(`準備中… ${Math.round(rendered - pos)} / ${PRE}秒`);
+      }
+    }
+  } catch (err) {
+    if (id === gen) pause();
+  }
 }
-
-worker.onmessage = ({ data: m }) => {
-  if (m.sf) { if (m.req === sfReq) onSF(m); return; }
-  if (m.err) { say(m.err); return; }
-  if (m.id !== gen || !playing) return;
-  waiting = false;
-  const buf = ctx.createBuffer(2, m.L.length, 32000);
-  buf.copyToChannel(m.L, 0); buf.copyToChannel(m.R, 1);
-  const src = ctx.createBufferSource();
-  src.buffer = buf;
-  src.connect(synth);
-  src.onended = () => { sources.delete(src); src.disconnect(); };
-  src.at = m.at;
-  sources.add(src);
-  rendered = m.at + buf.duration;
-  if (started) {
-    const late = ctx.currentTime + 0.05 - (t0 + m.at);
-    if (late > 0) t0 += late;
-    src.start(t0 + m.at);
-  } else if (rendered - pos >= PRE) begin();
-  pump();
-};
 
 function begin() {
   t0 = ctx.currentTime + 0.1 - pos;
   started = true;
   for (const src of sources) src.start(t0 + src.at);
   say('再生中');
+  loop();
 }
 
 function halt() {
@@ -239,22 +255,30 @@ function halt() {
     src.disconnect();
   }
   sources.clear();
-  started = waiting = false;
+  started = false;
+}
+
+function syncState(t) {
+  if (!synth) return;
+  const c = midiData.ctl;
+  while (idx < c.length && c[idx].t <= t) synth.handle(c[idx++], null);
 }
 
 function tick() {
-  pump();
   if (!started) return;
-  if (ctx.currentTime - t0 > midiData.duration + 3) stop();
-  else if (!document.hidden) draw();
+  const now = ctx.currentTime - t0;
+  syncState(now);
+  if (now > midiData.duration + 3) stop();
 }
 
 function startAt() {
+  synth.ch.forEach(c => c.reset());
+  idx = 0;
+  syncState(pos);
   rendered = pos;
-  worker.postMessage({ start: pos, id: gen });
-  timer = setInterval(tick, 125); // 画面更新は毎秒8回
+  timer = setInterval(tick, 100);
   say('準備中…');
-  pump();
+  fill(gen);
 }
 
 async function play() {
@@ -284,14 +308,18 @@ function stop() {
 
 function seekTo(t) {
   pos = clamp(t, 0, midiData.duration);
-  if (playing && ctx) { halt(); startAt(); }
+  if (playing && synth) { halt(); startAt(); }
   draw();
 }
 
 if ($('play')) $('play').onclick = () => playing ? pause() : play();
 if ($('stop')) $('stop').onclick = stop;
 if ($('seek')) $('seek').oninput = e => seekTo(e.target.value / 1000 * midiData.duration);
+if ($('bass')) $('bass').oninput = e => { setText('bassDb', `+${e.target.value}dB`); if (synth) synth.setBass(+e.target.value); };
+if ($('vol')) $('vol').oninput = e => { if (synth) synth.setVolume(e.target.value / 100); };
+
 // ---- 描画 ----
+const cv = $('roll'), g2 = cv ? cv.getContext('2d') : null;
 let chanEls = [];
 
 function buildChans() {
@@ -362,18 +390,103 @@ const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 
 function noteText(i, t) {
   const l = chNotes[i], on = new Set();
-  const e = lower(l, t + 1e-6);
-  for (let k = e - 1; k >= 0 && k >= e - 256 && l[k].t >= t - maxLen[i]; k--) { // 調べるのは直近256ノートまで
+  for (let k = lower(l, t - maxLen[i]); k < l.length && l[k].t <= t; k++) {
     if (l[k].end > t) on.add(l[k].note);
   }
   return [...on].sort((a, b) => a - b).map(n => `${n}(${NAMES[n % 12]}${Math.floor(n / 12) - 1})`).join(' ') || '-';
 }
 
+function loop() {
+  draw();
+  if (playing && started) requestAnimationFrame(loop);
+}
+
+let lanes = [], chLanes = [];
+const img = document.createElement('canvas'), ig = img.getContext('2d');
+let pix = null, pix32 = null;
+
+const rgb = (h, l) => {
+  const a = 0.7 * Math.min(l, 1 - l);
+  const f = n => { const k = (n + h / 30) % 12; return Math.round(255 * (l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)))); };
+  return (0xff000000 | f(4) << 16 | f(8) << 8 | f(0)) >>> 0;
+};
+const COL = Array.from({ length: 16 }, (_, c) => [rgb(c * 47 % 360, 0.52), rgb(c * 47 % 360, 0.75)]);
+const BG = 0xff261c14;
+
+function buildLanes() {
+  lanes = Array.from({ length: 128 }, () => []);
+  chLanes = Array.from({ length: 16 }, () => []);
+  const ctlEv = midiData.events.filter(e => e.type !== 'on' && e.type !== 'off');
+  midiData.ctl = ctlEv;
+  midiData.pedals = Array.from({ length: 16 }, (_, c) => ctlEv.filter(e => e.ch === c && e.type === 'cc' && e.a === 64));
+  chNotes = Array.from({ length: 16 }, () => []);
+  maxLen = new Array(16).fill(0);
+  for (const n of midiData.notes) {
+    chNotes[n.ch].push(n);
+    maxLen[n.ch] = Math.max(maxLen[n.ch], n.end - n.t);
+    const l = lanes[n.note & 127], last = l[l.length - 1];
+    let end = n.end;
+    if (last && last.end > n.t) { end = Math.max(end, last.end); last.end = n.t; }
+    l.push({ t: n.t, end, ch: n.ch });
+    const c = chLanes[n.ch], p = c[c.length - 1];
+    if (p && n.t <= p.end) p.end = Math.max(p.end, n.end); else c.push({ t: n.t, end: n.end });
+  }
+}
+
+function find(l, t, from = 0) {
+  let a = from, b = l.length;
+  while (a < b) { const m = (a + b) >> 1; if (l[m].end <= t) a = m + 1; else b = m; }
+  return a;
+}
+
 function draw() {
   const cur = playing && started ? Math.max(0, ctx.currentTime - t0) : pos;
 
+  if (cv && g2) {
+    const dpr = window.devicePixelRatio || 1;
+    const W = Math.round(cv.clientWidth * dpr), H = Math.round(cv.clientHeight * dpr);
+    if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+    g2.fillStyle = '#141c26';
+    g2.fillRect(0, 0, W, H);
+
+    if (midiData && W) {
+      const win = 6, before = 1.2, rows = hi - lo + 1, rh = H / rows;
+      const x = t => (t - (cur - before)) / win * W;
+
+      const cols = Math.min(cv.clientWidth, 960);
+      if (img.width !== cols || img.height !== rows) {
+        img.width = cols; img.height = rows;
+        pix = ig.createImageData(cols, rows); pix32 = new Uint32Array(pix.data.buffer);
+      }
+      pix32.fill(BG);
+      const start = cur - before, spp = win / cols;
+      for (let note = lo; note <= hi; note++) {
+        const l = lanes[note], row = (hi - note) * cols;
+        let i = find(l, start), px = 0;
+        while (i < l.length && px < cols) {
+          const s = l[i];
+          const a = Math.max(px, Math.floor((s.t - start) / spp));
+          if (a >= cols) break;
+          const b = Math.min(cols, Math.max(a + 1, Math.floor((s.end - start) / spp) - 1));
+          pix32.fill(COL[s.ch][s.t <= cur && cur < s.end ? 1 : 0], row + a, row + b);
+          px = b;
+          i = find(l, start + px * spp, i + 1);
+        }
+      }
+      ig.putImageData(pix, 0, 0);
+      g2.imageSmoothingEnabled = false;
+      g2.drawImage(img, 0, 0, W, H);
+      g2.fillStyle = '#141c26';
+      if (rh >= 3) for (let r = 1; r < rows; r++) g2.fillRect(0, Math.round(r * rh), W, 1);
+
+      g2.fillStyle = '#fff';
+      g2.fillRect(x(cur), 0, 1.5 * dpr, H);
+    }
+  }
+
   if (!midiData) return;
 
+  const active = chLanes.map(l => { const i = find(l, cur); return i < l.length && l[i].t <= cur; });
   setText('time', `${fmt(cur)} / ${fmt(midiData.duration)}`);
   if ($('seek') && document.activeElement !== $('seek')) {
     $('seek').value = cur / (midiData.duration || 1) * 1000;
@@ -398,7 +511,7 @@ function draw() {
         const td = el.cells[k], s = String(v);
         if (td.textContent !== s) td.textContent = s;
       });
-    const isOn = el.cells[3].textContent !== '-';
+    const isOn = !!active[i];
     if (el.on !== isOn) {
       el.tr.className = isOn ? 'on' : '';
       el.tdState.textContent = isOn ? '再生中' : '-';
@@ -407,6 +520,7 @@ function draw() {
   });
 }
 
+window.addEventListener('resize', draw);
 draw();
 loadDefault();
 </script>
