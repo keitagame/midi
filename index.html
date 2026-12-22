@@ -166,7 +166,7 @@ if ($('midInput')) {
 }
 
 // ---- シーケンサー(先読みレンダリング) ----
-const CHUNK = 16, PRE = 32, AHEAD = 64;
+const CHUNK = 4, PRE = 16, AHEAD = 16;
 let gen = 0, rendered = 0, started = false;
 const sources = new Set();
 
@@ -190,13 +190,8 @@ async function render(a) {
     }
     end = Math.max(end, e);
   }
-  const rate = ctx.sampleRate;
-  const off = new OfflineAudioContext(2, Math.ceil((end - a + 4) * rate), rate);
-  const s = new Synth(off);
+  const s = new Synth(null);
   s.sf = sf;
-  s.maxTails = Infinity;
-  s.master.disconnect();
-  s.master.connect(off.destination);
   const first = lower(ctl, a);
   for (let i = 0; i < first; i++) s.handle(ctl[i], null);
   for (let i = 0; i < 16; i++) s.chanApply(i, 0);
@@ -204,7 +199,7 @@ async function render(a) {
     const e = events[i];
     if (e.type !== 'on' || e.t < b) s.handle(e, e.t - a);
   }
-  return off.startRendering();
+  return s.render(ctx, end - a + 4);
 }
 
 async function fill(id) {
