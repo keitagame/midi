@@ -179,9 +179,9 @@ class Synth {
       c.attack.value = att; c.release.value = rel;
       return c;
     };
-    this.low = eq('lowshelf', 110, 4);
+    this.low = eq('lowshelf', 150, -4);
     const head = ctx.createGain(); head.gain.value = 0.8;
-    [this.master, head, this.low, eq('peaking', 350, -2.5, 0.9), eq('peaking', 3200, 1.5, 0.8),
+    [this.master, head, eq('highpass', 40, 0), this.low, eq('peaking', 350, -2.5, 0.9), eq('peaking', 3200, 1.5, 0.8),
       eq('highshelf', 8500, 4), comp(-16, 8, 2.5, 0.012, 0.18), comp(-3, 0, 20, 0.001, 0.08), ctx.destination]
       .reduce((from, to) => (from.connect(to), to));
   }
